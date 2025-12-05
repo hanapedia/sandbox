@@ -1,0 +1,26 @@
+[
+  {
+    "arguments": [
+      "/usr/bin/clang",
+      "-target",
+      "bpf",
+      "-O2",
+      "-g",
+      "-Wall",
+      "-Werror",
+      "-D__TARGET_ARCH_arm64",
+      "-I/home/hanapedia.linux/code/src/github.com/hanapedia/sandbox/bpf/include",
+      "-I/usr/include",
+      "-I/usr/include/bpf",
+      "-I/usr/include/linux",
+      "-I/usr/include/aarch64-linux-gnu",
+      "-c",
+      "-o",
+      "xdp_counter.bpf.o",
+      "xdp_counter.bpf.c"
+    ],
+    "directory": "/home/hanapedia.linux/code/src/github.com/hanapedia/sandbox/bpf",
+    "file": "/home/hanapedia.linux/code/src/github.com/hanapedia/sandbox/bpf/xdp_counter.bpf.c",
+    "output": "/home/hanapedia.linux/code/src/github.com/hanapedia/sandbox/bpf/xdp_counter.bpf.o"
+  }
+]
