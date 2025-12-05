@@ -1,26 +1,26 @@
-// bpf/xdp_counter.bpf.c
-#include "vmlinux.h"
+
+//go:build ignore
+
+#include <linux/bpf.h>
 #include <bpf/bpf_helpers.h>
-#include <bpf/bpf_endian.h>
 
 struct {
-    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
-    __uint(max_entries, 1);
+    __uint(type, BPF_MAP_TYPE_ARRAY); 
     __type(key, __u32);
     __type(value, __u64);
-} packet_cnt SEC(".maps");
+    __uint(max_entries, 1);
+} pkt_count SEC(".maps"); 
 
-SEC("xdp")
-int xdp_count(struct xdp_md *ctx)
-{
-    __u32 key = 0;
-    __u64 *value;
+// count_packets atomically increases a packet counter on every invocation.
+SEC("xdp") 
+int count_packets() {
+    __u32 key    = 0; 
+    __u64 *count = bpf_map_lookup_elem(&pkt_count, &key); 
+    if (count) { 
+        __sync_fetch_and_add(count, 1); 
+    }
 
-    value = bpf_map_lookup_elem(&packet_cnt, &key);
-    if (value)
-        __sync_fetch_and_add(value, 1);
-
-    return XDP_PASS;
+    return XDP_PASS; 
 }
 
-char LICENSE[] SEC("license") = "GPL";
+char __license[] SEC("license") = "Dual MIT/GPL";
