@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"net"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -55,8 +56,8 @@ type VethPair struct {
 	PeerNetns string
 	Type      LinkType
 
-	created              bool
-	peerNetnsCreated     bool
+	created               bool
+	peerNetnsCreated      bool
 	deletePeerNetnsOnDone bool
 }
 
@@ -82,12 +83,12 @@ func NewVethPair(ctx context.Context, opts Options) (*VethPair, error) {
 	peerNs := normalizeNetns(opts.PeerNetns)
 
 	v := &VethPair{
-		HostIfName:           opts.HostIfName,
-		PeerIfName:           opts.PeerIfName,
-		HostIPCIDR:           opts.HostIPCIDR,
-		PeerIPCIDR:           opts.PeerIPCIDR,
-		PeerNetns:            peerNs,
-		Type:                 opts.Type,
+		HostIfName:            opts.HostIfName,
+		PeerIfName:            opts.PeerIfName,
+		HostIPCIDR:            opts.HostIPCIDR,
+		PeerIPCIDR:            opts.PeerIPCIDR,
+		PeerNetns:             peerNs,
+		Type:                  opts.Type,
 		deletePeerNetnsOnDone: opts.DeletePeerNetnsOnCleanup,
 	}
 
@@ -141,6 +142,26 @@ func NewVethPair(ctx context.Context, opts Options) (*VethPair, error) {
 		}
 	}
 
+	// 5. Optional: add default route in peer netns via host side address.
+	// This assumes:
+	//   - Peer is in a separate netns (v.PeerNetns != "")
+	//   - Host side has an IP (v.HostIPCIDR != "")
+	if v.PeerNetns != "" && v.HostIPCIDR != "" {
+		gwIP, err := ipFromCIDR(v.HostIPCIDR)
+		if err != nil {
+			return cleanupOnErr(fmt.Errorf("parse host IP CIDR %q: %w", v.HostIPCIDR, err))
+		}
+
+		// ip netns exec <peer> ip route replace default via <gwIP> dev <peerIfName>
+		if err := runIP(ctx, v.PeerNetns,
+			"route", "replace", "default",
+			"via", gwIP,
+			"dev", v.PeerIfName,
+		); err != nil {
+			return cleanupOnErr(fmt.Errorf("add default route in netns %s: %w", v.PeerNetns, err))
+		}
+	}
+
 	return v, nil
 }
 
@@ -186,30 +207,30 @@ func (v *VethPair) cleanupNetnsOnly(ctx context.Context) error {
 const ifNameMaxLen = 15
 
 func genIfName(prefix string) string {
-    if len(prefix) >= ifNameMaxLen {
-        return prefix[:ifNameMaxLen]
-    }
+	if len(prefix) >= ifNameMaxLen {
+		return prefix[:ifNameMaxLen]
+	}
 
-    suffixLen := ifNameMaxLen - len(prefix)
-    // We'll generate more hex than needed and trim.
-    // Each byte -> 2 hex chars.
-    byteLen := (suffixLen + 1) / 2
+	suffixLen := ifNameMaxLen - len(prefix)
+	// We'll generate more hex than needed and trim.
+	// Each byte -> 2 hex chars.
+	byteLen := (suffixLen + 1) / 2
 
-    b := make([]byte, byteLen)
-    if _, err := rand.Read(b); err != nil {
-        // fallback if /dev/urandom fails
-        return prefix[:min(len(prefix), ifNameMaxLen)]
-    }
+	b := make([]byte, byteLen)
+	if _, err := rand.Read(b); err != nil {
+		// fallback if /dev/urandom fails
+		return prefix[:min(len(prefix), ifNameMaxLen)]
+	}
 
-    hexStr := hex.EncodeToString(b)
-    return prefix + hexStr[:suffixLen]
+	hexStr := hex.EncodeToString(b)
+	return prefix + hexStr[:suffixLen]
 }
 
 func min(a, b int) int {
-    if a < b {
-        return a
-    }
-    return b
+	if a < b {
+		return a
+	}
+	return b
 }
 
 func normalizeNetns(ns string) string {
@@ -250,11 +271,11 @@ func deleteNetns(ctx context.Context, name string) error {
 
 // runIP runs `ip` optionally in a given ip-netns (nsName == "" means root).
 func runIP(ctx context.Context, nsName string, args ...string) error {
-    fullArgs := make([]string, 0, len(args)+4)
-    if nsName != "" {
-        fullArgs = append(fullArgs, "netns", "exec", nsName, "ip")
-    }
-    fullArgs = append(fullArgs, args...)
+	fullArgs := make([]string, 0, len(args)+4)
+	if nsName != "" {
+		fullArgs = append(fullArgs, "netns", "exec", nsName, "ip")
+	}
+	fullArgs = append(fullArgs, args...)
 
 	cmd := exec.CommandContext(ctx, "ip", fullArgs...)
 	var stderr bytes.Buffer
@@ -289,4 +310,12 @@ func isNotFoundErr(err error) bool {
 	s := err.Error()
 	return strings.Contains(s, "Cannot find device") ||
 		strings.Contains(s, "does not exist")
+}
+
+func ipFromCIDR(cidr string) (string, error) {
+	ip, _, err := net.ParseCIDR(cidr)
+	if err != nil {
+		return "", err
+	}
+	return ip.String(), nil
 }
