@@ -17,47 +17,17 @@ import (
 func main() {
 	ctx := context.Background()
 
-	vp, err := netns.NewVethPair(ctx, netns.Options{
-		HostIPCIDR: "10.0.0.1/24",
-		PeerIPCIDR: "10.0.0.2/24",
-
-		PeerNetns:                "ns1",
-		EnsurePeerNetns:          true,
-		DeletePeerNetnsOnCleanup: true,
-	})
+	vpt1, err := NewVethPairWithTCXCounter(ctx, "10.0.0.1/24", "10.0.0.2/24", "ns1")
 	if err != nil {
-		log.Fatal(err)
+		log.Fatal("Failed to create veth pair with tcx program:", err)
 	}
-	defer vp.Cleanup(ctx)
+	defer vpt1.Close(ctx)
 
-	// host side: root netns, vp.HostIfName
-	// peer side: ns1, vp.PeerIfName
-	log.Printf("created veth %s (host) <-> %s (ns %s)", vp.HostIfName, vp.PeerIfName, vp.PeerNetns)
-
-	// Load the compiled eBPF ELF and load it into the kernel.
-	var objs generated.CounterObjects
-	if err := generated.LoadCounterObjects(&objs, nil); err != nil {
-		log.Fatal("Loading eBPF objects:", err)
-	}
-	defer objs.Close()
-
-	iface, err := net.InterfaceByName(vp.HostIfName)
+	vpt2, err := NewVethPairWithTCXCounter(ctx, "10.0.1.1/24", "10.0.1.2/24", "ns2")
 	if err != nil {
-		log.Fatalf("Getting interface %s: %s", vp.HostIfName, err)
+		log.Fatal("Failed to create veth pair with tcx program:", err)
 	}
-
-	// Attach count_packets to the network interface.
-	link, err := link.AttachTCX(link.TCXOptions{
-		Interface: iface.Index,
-		Program:   objs.CountPackets,
-		Attach:    ebpf.AttachTCXIngress,
-	})
-	if err != nil {
-		log.Fatal("Attaching TCX Ingress:", err)
-	}
-	defer link.Close()
-
-	log.Printf("Counting incoming packets on %s..", vp.HostIfName)
+	defer vpt2.Close(ctx)
 
 	// Periodically fetch the packet counter from PktCount,
 	// exit the program when interrupted.
@@ -67,15 +37,79 @@ func main() {
 	for {
 		select {
 		case <-tick:
-			var count uint64
-			err := objs.PktCount.Lookup(uint32(0), &count)
-			if err != nil {
-				log.Fatal("Map lookup:", err)
-			}
-			log.Printf("Received %d packets", count)
+			vpt1.LookUpConter()
+			vpt2.LookUpConter()
 		case <-stop:
 			log.Print("Received signal, exiting..")
 			return
 		}
 	}
+}
+
+type VethPairWithTCXCounter struct {
+	vp   *netns.VethPair
+	objs generated.CounterObjects
+	link link.Link
+}
+
+func NewVethPairWithTCXCounter(ctx context.Context, hcidr, pcidr, pnetns string) (*VethPairWithTCXCounter, error) {
+	vp, err := netns.NewVethPair(ctx, netns.Options{
+		HostIPCIDR: hcidr,
+		PeerIPCIDR: pcidr,
+
+		PeerNetns:                pnetns,
+		EnsurePeerNetns:          true,
+		DeletePeerNetnsOnCleanup: true,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	// host side: root netns, vp.HostIfName
+	// peer side: ns1, vp.PeerIfName
+	log.Printf("created veth %s (host) <-> %s (ns %s)", vp.HostIfName, vp.PeerIfName, vp.PeerNetns)
+
+	// Load the compiled eBPF ELF and load it into the kernel.
+	var objs generated.CounterObjects
+	if err := generated.LoadCounterObjects(&objs, nil); err != nil {
+		return nil, err
+	}
+
+	iface, err := net.InterfaceByName(vp.HostIfName)
+	if err != nil {
+		return nil, err
+	}
+
+	// Attach count_packets to the network interface.
+	link, err := link.AttachTCX(link.TCXOptions{
+		Interface: iface.Index,
+		Program:   objs.CountPackets,
+		Attach:    ebpf.AttachTCXIngress,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	log.Printf("Counting incoming packets on %s..", vp.HostIfName)
+
+	return &VethPairWithTCXCounter{
+		vp:   vp,
+		objs: objs,
+		link: link,
+	}, nil
+}
+
+func (vpt *VethPairWithTCXCounter) Close(ctx context.Context) {
+	vpt.objs.Close()
+	vpt.link.Close()
+	vpt.vp.Cleanup(ctx)
+}
+
+func (vpt *VethPairWithTCXCounter) LookUpConter() error {
+	var count uint64
+	if err := vpt.objs.PktCount.Lookup(uint32(0), &count); err != nil {
+		return err
+	}
+	log.Printf("Received %d packets on %s", count, vpt.vp.HostIfName)
+	return nil
 }
