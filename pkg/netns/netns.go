@@ -59,6 +59,8 @@ type VethPair struct {
 	created               bool
 	peerNetnsCreated      bool
 	deletePeerNetnsOnDone bool
+
+	forwardRulesAdded bool
 }
 
 // NewVethPair creates a veth pair, optionally a peer netns, and configures IPs.
@@ -162,6 +164,11 @@ func NewVethPair(ctx context.Context, opts Options) (*VethPair, error) {
 		}
 	}
 
+	// 6. Add iptables rule to allow netns to netns forwarding via host ns.
+	if err := v.addForwardRules(ctx); err != nil {
+        return cleanupOnErr(fmt.Errorf("configure forwarding rules for %s: %w", v.PeerIPCIDR, err))
+    }
+
 	return v, nil
 }
 
@@ -169,6 +176,11 @@ func NewVethPair(ctx context.Context, opts Options) (*VethPair, error) {
 // Idempotent-ish: repeated calls are fine.
 func (v *VethPair) Cleanup(ctx context.Context) error {
 	var firstErr error
+
+	// Remove iptables rules first (so we don't leave dead references).
+    if err := v.deleteForwardRules(ctx); err != nil {
+        firstErr = fmt.Errorf("delete forwarding rules: %w", err)
+    }
 
 	if v.created {
 		// Deleting one side of a veth pair from root removes both ends,
@@ -291,6 +303,21 @@ func runIP(ctx context.Context, nsName string, args ...string) error {
 	return nil
 }
 
+func runIPTables(ctx context.Context, args ...string) error {
+    cmd := exec.CommandContext(ctx, "iptables", args...)
+    var stderr bytes.Buffer
+    cmd.Stderr = &stderr
+
+    if err := cmd.Run(); err != nil {
+        msg := strings.TrimSpace(stderr.String())
+        if msg != "" {
+            return fmt.Errorf("iptables %v: %v (%s)", args, err, msg)
+        }
+        return fmt.Errorf("iptables %v: %w", args, err)
+    }
+    return nil
+}
+
 func linkAddrAddAndUp(ctx context.Context, nsName, ifName, cidr string) error {
 	if err := runIP(ctx, nsName, "addr", "add", cidr, "dev", ifName); err != nil {
 		return err
@@ -318,4 +345,82 @@ func ipFromCIDR(cidr string) (string, error) {
 		return "", err
 	}
 	return ip.String(), nil
+}
+
+const labInternalCIDR = "10.0.0.0/8"
+
+func (v *VethPair) addForwardRules(ctx context.Context) error {
+    // We key the firewall rule off the peer side CIDR (netns side).
+    if v.PeerIPCIDR == "" {
+        return nil
+    }
+
+    // 10/8 -> peer
+    if err := runIPTables(ctx,
+        "-I", "DOCKER-USER", "1",
+        "-s", labInternalCIDR,
+        "-d", v.PeerIPCIDR,
+        "-j", "ACCEPT",
+    ); err != nil {
+        return err
+    }
+
+    // peer -> 10/8
+    if err := runIPTables(ctx,
+        "-I", "DOCKER-USER", "1",
+        "-s", v.PeerIPCIDR,
+        "-d", labInternalCIDR,
+        "-j", "ACCEPT",
+    ); err != nil {
+        // best-effort rollback of the first rule
+        _ = v.deleteForwardRules(ctx)
+        return err
+    }
+
+    v.forwardRulesAdded = true
+    return nil
+}
+
+func (v *VethPair) deleteForwardRules(ctx context.Context) error {
+    if !v.forwardRulesAdded || v.PeerIPCIDR == "" {
+        return nil
+    }
+
+    var firstErr error
+
+    // Delete must match exactly the rules we inserted.
+    if err := runIPTables(ctx,
+        "-D", "DOCKER-USER",
+        "-s", labInternalCIDR,
+        "-d", v.PeerIPCIDR,
+        "-j", "ACCEPT",
+    ); err != nil && !isIptablesRuleNotFound(err) {
+        firstErr = err
+    }
+
+    if err := runIPTables(ctx,
+        "-D", "DOCKER-USER",
+        "-s", v.PeerIPCIDR,
+        "-d", labInternalCIDR,
+        "-j", "ACCEPT",
+    ); err != nil && !isIptablesRuleNotFound(err) && firstErr == nil {
+        firstErr = err
+    }
+
+    if firstErr == nil {
+        v.forwardRulesAdded = false
+    }
+    return firstErr
+}
+
+func isIptablesRuleNotFound(err error) bool {
+    if err == nil {
+        return false
+    }
+    s := err.Error()
+    // iptables errors when deleting a non-existent rule vary a bit;
+    // we treat these as "already cleaned up".
+    return strings.Contains(s, "No chain/target/match by that name") ||
+        strings.Contains(s, "Bad rule") ||
+        strings.Contains(s, "iptables: No such file or directory")
 }
