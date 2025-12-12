@@ -1,0 +1,9 @@
+# Top-most EditorConfig file
+root = true
+
+# Use 4 spaces for C and C++ files
+[*.{c,h,cpp,hpp,cc,hh}]
+indent_style = space
+indent_size = 4
+tab_width = 4
+
